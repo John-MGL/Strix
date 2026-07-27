@@ -1727,6 +1727,7 @@ class StrixTUIApp(App):  # type: ignore[misc]
             live_view=self.live_view,
             target_agent_id=target_agent_id,
             message=message,
+            ui_thread_call=self.call_from_thread,
         )
         if not submitted:
             self.notify("Scan loop is not ready; message was not sent", severity="warning")
