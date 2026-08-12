@@ -16,6 +16,8 @@ func statusIcon(status string) (string, lipgloss.Style) {
 		return "✓ Done", Col(Green)
 	case "failed":
 		return "✗ Failed", Col(SevCrit)
+	case "blocked":
+		return "■ Blocked by safety policy", Col(AmberY)
 	case "error":
 		return "✗ Error", Col(SevCrit)
 	}
@@ -29,7 +31,7 @@ func renderGenericTool(name string, args map[string]any, result any, status stri
 	for _, k := range SortedKeys(args) {
 		b.WriteString("  " + Dim().Render(k) + ": " + StringValue(args[k]) + "\n")
 	}
-	if (status == "completed" || status == "failed" || status == "error") && result != nil {
+	if (status == "completed" || status == "failed" || status == "blocked" || status == "error") && result != nil {
 		b.WriteString(lipgloss.NewStyle().Bold(true).Render("Result: ") + StringValue(result))
 	} else {
 		icon, style := statusIcon(status)
@@ -132,4 +134,19 @@ func CollapseTool(full, name string, expanded bool) (string, bool) {
 	}
 	hint := Dim().Italic(true).Render(fmt.Sprintf("  … +%d line%s — click to expand", hidden, plural))
 	return preview + "\n" + hint, true
+}
+
+// safetyBlockLine renders the safety verdict for a tool call the safety runtime
+// refused. Every renderer that shows a result must call it: without it a blocked
+// call is indistinguishable from one that ran.
+func safetyBlockLine(result any) string {
+	reason := "Action blocked by safety policy"
+	if envelope, ok := result.(map[string]any); ok {
+		if safety, ok := envelope["safety"].(map[string]any); ok {
+			if value := StringValue(safety["reason"]); value != "" {
+				reason = value
+			}
+		}
+	}
+	return Col(AmberY).Render("■ Blocked: " + reason)
 }
