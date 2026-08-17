@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import logging
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 
 from strix.agents.prompt import render_system_prompt
 from strix.config import load_settings
+from strix.config.models import is_bedrock_route, is_claude_model
 from strix.tools.agents_graph.tools import (
     agent_finish,
     create_agent,
@@ -535,6 +537,32 @@ def _ensure_unique_tool_names(tools: Sequence[Tool]) -> None:
         raise ValueError(msg)
 
 
+def _bedrock_claude_strict_tool_limit_exceeded(tool_count: int) -> bool:
+    """Whether ``tool_count`` strict-schema tools would exceed Bedrock's cap.
+
+    AWS Bedrock's Converse API rejects a request with more than 20
+    strict-mode tool schemas (``ValidationException: Too many strict
+    tools``). Strix's own ``_BASE_TOOLS`` alone already exceeds 20 once
+    ``_EXTRA_TOOLS``/agent-browser/shell/filesystem tools are added, so any
+    Bedrock Claude scan with more than a couple of extra tools hits this.
+    """
+    return tool_count > 20
+
+
+def _disable_strict_schema(tool: Tool) -> Tool:
+    """Return a non-strict copy, never mutating the shared tool singleton.
+
+    ``_BASE_TOOLS``/``_EXTRA_TOOLS`` entries are shared module-level objects
+    reused by every ``build_strix_agent`` call; flipping ``strict_json_schema``
+    in place would leak across builds (e.g. a Bedrock root agent's tools
+    would stay non-strict for a later non-Bedrock child agent in the same
+    process).
+    """
+    if isinstance(tool, FunctionTool) and tool.strict_json_schema:
+        return dataclasses.replace(tool, strict_json_schema=False)
+    return tool
+
+
 def register_agent_tools(*tools: Tool) -> None:
     """Register tools for every scan agent built afterwards.
 
@@ -571,6 +599,7 @@ def build_strix_agent(
     system_prompt_context: dict[str, Any] | None = None,
     extra_tools: Sequence[Tool] | None = None,
     instructions_override: str | None = None,
+    model_name: str | None = None,
 ) -> SandboxAgent[Any]:
     """Build a SandboxAgent for either root or child use.
 
@@ -581,6 +610,10 @@ def build_strix_agent(
             registered via ``register_agent_tools``.
         instructions_override: Use this verbatim as the system prompt instead
             of rendering the built-in scan prompt.
+        model_name: The effective model for this run (e.g. ``RunConfig.model``
+            / ``run_strix_scan(model=...)``), which can differ from
+            ``load_settings().llm.model``. Falls back to the settings model
+            when omitted, e.g. for tests that don't go through the runner.
     """
     if instructions_override is not None:
         instructions = instructions_override
@@ -609,6 +642,16 @@ def build_strix_agent(
         else tool
         for tool in tools
     ]
+
+    effective_model = model_name if model_name is not None else load_settings().llm.model
+    if (
+        is_claude_model(effective_model)
+        and is_bedrock_route(effective_model)
+        and _bedrock_claude_strict_tool_limit_exceeded(len(tools))
+    ):
+        # Bedrock rejects the whole request over the 20-strict-tool cap, not
+        # just the tools past #20, so every tool must drop strict mode here.
+        tools = [_disable_strict_schema(tool) for tool in tools]
 
     logger.info(
         "Built %s agent '%s' (skills=%d, tools=%d, scan_mode=%s, whitebox=%s)",
@@ -648,12 +691,15 @@ def make_child_factory(
     interactive: bool = False,
     chat_completions_tools: bool = False,
     system_prompt_context: dict[str, Any] | None = None,
+    model_name: str | None = None,
 ) -> Any:
     """Return the runner-owned builder used by ``spawn_child_agent``.
 
     Run-level arguments (``scan_mode``, ``is_whitebox``, etc.) are
     captured in a closure so each child inherits scan-level configuration
-    without the graph tool knowing about runner internals.
+    without the graph tool knowing about runner internals. ``model_name`` is
+    the effective run model (see ``build_strix_agent``), so children built
+    later in the scan see the same model classification as the root agent.
     """
 
     def _factory(*, name: str, skills: list[str]) -> SandboxAgent[Any]:
@@ -666,6 +712,7 @@ def make_child_factory(
             interactive=interactive,
             chat_completions_tools=chat_completions_tools,
             system_prompt_context=system_prompt_context,
+            model_name=model_name,
         )
 
     return _factory
