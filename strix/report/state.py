@@ -13,6 +13,7 @@ from agents.usage import Usage
 
 from strix.config import codex
 from strix.config.loader import load_settings
+from strix.runtime.backends import backend_supports_bind_mounts
 from strix.core.paths import run_dir_for
 from strix.report.pricing import resolve_litellm_model
 from strix.report.sarif import write_sarif
@@ -396,6 +397,10 @@ class ReportState:
         self.end_time = None
         self.scan_results = None
         self.final_scan_result = None
+        backend_name = load_settings().runtime.backend
+        use_bind_mounts = backend_supports_bind_mounts(backend_name) and not load_settings().runtime.require_mount_free
+        transport = "bind-mount" if use_bind_mounts else "mount-free"
+
         self.run_record.update(
             {
                 "targets_info": config.get("targets", []),
@@ -406,6 +411,7 @@ class ReportState:
                 "local_sources": config.get("local_sources", []),
                 "scope_mode": config.get("scope_mode", "auto"),
                 "diff_base": config.get("diff_base"),
+                "transport": transport,
             }
         )
 

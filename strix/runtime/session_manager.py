@@ -8,12 +8,18 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agents.sandbox.entries import BaseEntry, File, LocalDir
+import stat
+
+from agents.sandbox.entries import BaseEntry, Dir, File, LocalDir
 from agents.sandbox.manifest import Environment, Manifest
 
 from strix.config import load_settings
 from strix.core.paths import run_dir_for, runtime_state_dir
-from strix.runtime.backends import backend_supports_bind_mounts, get_backend
+from strix.runtime.backends import (
+    backend_supports_bind_mounts,
+    backend_supports_mount_free,
+    get_backend,
+)
 from strix.runtime.caido_bootstrap import bootstrap_caido
 
 
@@ -63,6 +69,37 @@ def build_bind_mounts(local_sources: list[dict[str, Any]]) -> list[dict[str, Any
     return bind_mounts
 
 
+def _symlink_safe_dir_entry(root: Path) -> Dir:
+    """Walk *root* recursively and build a ``Dir`` entry tree.
+
+    Symlinks are resolved to their real targets and copied as regular ``File``
+    entries so that the SDK ``LocalDir`` symlink rejection is bypassed entirely.
+    Dangling symlinks are silently skipped with a warning.
+    """
+    children: dict[str | Path, BaseEntry] = {}
+    for item in sorted(root.iterdir()):
+        if item.is_symlink():
+            target = item.resolve()
+            if not target.exists():
+                logger.warning("mount-free: skipping dangling symlink %s", item)
+                continue
+            if target.is_dir():
+                children[item.name] = _symlink_safe_dir_entry(target)
+            elif target.is_file():
+                try:
+                    children[item.name] = File(content=target.read_bytes())
+                except OSError:
+                    logger.warning("mount-free: could not read symlink target %s -> %s", item, target)
+        elif item.is_dir():
+            children[item.name] = _symlink_safe_dir_entry(item)
+        elif item.is_file():
+            try:
+                children[item.name] = File(content=item.read_bytes())
+            except OSError:
+                logger.warning("mount-free: could not read file %s", item)
+    return Dir(children=children)
+
+
 def build_manifest_entries(local_sources: list[dict[str, Any]]) -> dict[str | Path, BaseEntry]:
     entries: dict[str | Path, BaseEntry] = {}
     for src in local_sources:
@@ -70,7 +107,16 @@ def build_manifest_entries(local_sources: list[dict[str, Any]]) -> dict[str | Pa
         host_path = src.get("source_path") or ""
         if not ws_subdir or not host_path:
             continue
-        entries[ws_subdir] = LocalDir(src=Path(host_path).expanduser().resolve())
+        resolved = Path(host_path).expanduser().resolve()
+        # Use a symlink-safe walker when the path contains symlinks so that
+        # the SDK LocalDir materializer (which rejects symlinks) does not
+        # abort sandbox startup for common project layouts.
+        has_symlinks = any(p.is_symlink() for p in resolved.rglob("*"))
+        if has_symlinks:
+            logger.info("mount-free: %s contains symlinks — using symlink-safe uploader", resolved)
+            entries[ws_subdir] = _symlink_safe_dir_entry(resolved)
+        else:
+            entries[ws_subdir] = LocalDir(src=resolved)
     return entries
 
 
@@ -277,8 +323,18 @@ async def create_or_reuse(
 
     backend_name = load_settings().runtime.backend
     backend = get_backend(backend_name)
+    require_mount_free = load_settings().runtime.require_mount_free
+    use_bind_mounts = backend_supports_bind_mounts(backend_name)
 
-    if backend_supports_bind_mounts(backend_name):
+    if require_mount_free:
+        if not backend_supports_mount_free(backend_name):
+            raise RuntimeError(
+                f"Sandbox backend {backend_name!r} does not support mount-free transport."
+            )
+        logger.info("Mount-free transport required; disabling bind mounts.")
+        use_bind_mounts = False
+
+    if use_bind_mounts:
         bind_mounts = build_bind_mounts(local_sources)
         entries: dict[str | Path, BaseEntry] = {}
         if extra_files:
